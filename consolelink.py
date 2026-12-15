@@ -13,7 +13,7 @@ from ctypes import wintypes
 
 import customtkinter as ctk
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 WEB_URL = "https://links.jualard.workers.dev/"
 VCP_ENTRADA = 0x60
 # Misma ruta que usaba la versión Electron, para conservar tu configuración
@@ -63,27 +63,47 @@ def _hmonitores():
     return encontrados
 
 
+_cache = None  # monitores ya abiertos; solo los usa el hilo DDC/CI
+
+
+def liberar_monitores():
+    global _cache
+    for grupo in _cache or []:
+        if grupo:
+            dxva2.DestroyPhysicalMonitors(len(grupo), grupo)
+    _cache = None
+
+
+def _abrir_monitores():
+    global _cache
+    liberar_monitores()
+    _cache = []
+    for hmonitor in _hmonitores():
+        cantidad = wintypes.DWORD()
+        grupo = None
+        if (dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, ctypes.byref(cantidad))
+                and cantidad.value):
+            fisicos = (PHYSICAL_MONITOR * cantidad.value)()
+            if dxva2.GetPhysicalMonitorsFromHMONITOR(hmonitor, cantidad.value, fisicos):
+                grupo = fisicos
+        _cache.append(grupo)
+
+
 def _con_monitor(indice, accion):
-    """Abre el monitor físico, ejecuta la acción y libera el handle."""
-    monitores = _hmonitores()
-    if not 0 <= indice < len(monitores):
+    """Ejecuta la acción sobre un monitor ya abierto."""
+    if _cache is None:
+        _abrir_monitores()
+    if not 0 <= indice < len(_cache):
         raise RuntimeError("Monitor no encontrado.")
-    cantidad = wintypes.DWORD()
-    if (not dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR(
-            monitores[indice], ctypes.byref(cantidad)) or not cantidad.value):
+    if not _cache[indice]:
         raise RuntimeError("No se pudo acceder al monitor.")
-    fisicos = (PHYSICAL_MONITOR * cantidad.value)()
-    if not dxva2.GetPhysicalMonitorsFromHMONITOR(monitores[indice], cantidad.value, fisicos):
-        raise RuntimeError("No se pudo acceder al monitor.")
-    try:
-        return accion(fisicos[0])
-    finally:
-        dxva2.DestroyPhysicalMonitors(cantidad.value, fisicos)
+    return accion(_cache[indice][0])
 
 
 def listar_monitores():
     nombres = []
-    for i in range(len(_hmonitores())):
+    _abrir_monitores()
+    for i in range(len(_cache)):
         try:
             desc = _con_monitor(i, lambda m: m.descripcion)
         except RuntimeError:
@@ -94,9 +114,17 @@ def listar_monitores():
 
 def cambiar_entrada(indice, valor):
     def accion(m):
-        if not dxva2.SetVCPFeature(m.handle, VCP_ENTRADA, valor):
-            raise RuntimeError("El monitor rechazó el cambio. Revisa que DDC/CI esté activado.")
-    _con_monitor(indice, accion)
+        return dxva2.SetVCPFeature(m.handle, VCP_ENTRADA, valor)
+
+    try:
+        if _con_monitor(indice, accion):
+            return
+    except RuntimeError:
+        pass
+    # El monitor pudo desconectarse o suspenderse: se reabre y se reintenta una vez
+    _abrir_monitores()
+    if not _con_monitor(indice, accion):
+        raise RuntimeError("El monitor rechazó el cambio. Revisa que DDC/CI esté activado.")
 
 
 def leer_entrada(indice):
@@ -416,7 +444,6 @@ class ConsoleLink(ctk.CTk):
     def ir(self, vista):
         self.vista = vista
         self.dibujar()
-        self.leer()
 
     def cambiar_idioma(self, valor):
         self.idioma = valor.lower()
@@ -468,8 +495,9 @@ class ConsoleLink(ctk.CTk):
             if error:
                 self.avisar("error", error, ROSA)
                 return
-            self.avisar(despues, dato, CIAN)
-            self.after(1200, self.leer)
+            self.entrada = valor  # ya sabemos cuál quedó, no hace falta preguntar
+            self.mensaje = (despues, dato, CIAN)
+            self.dibujar()
 
         self.tarea(lambda: cambiar_entrada(indice, valor), listo)
 
@@ -508,4 +536,6 @@ if __name__ == "__main__":
     # Para que la barra de tareas use el icono de la app y no el de Python
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("com.jualard.consolelink")
     ctk.set_appearance_mode("dark")
-    ConsoleLink().mainloop()
+    app = ConsoleLink()
+    app.mainloop()
+    app.hilo.submit(liberar_monitores).result()
